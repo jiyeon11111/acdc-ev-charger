@@ -225,9 +225,9 @@ if step > 0 and len(districts) > 1 and hidden:
     st.markdown("**숨은 부족 구** · 충전기 총량으로는 괜찮아 보이지만, 지금 기준으로 보면 부족한 구")
     cols = st.columns(len(hidden))
     for col, x in zip(cols, hidden):
-        col.metric(x["gu"], f"{x['rank']}위", f"{x['rank_change']}계단 상승", delta_color="inverse",
-                   help=f"전체 충전기 기준 {x['rank_step0']}위 → 지금 기준 {x['rank']}위")
-        col.caption(f"전체 충전기 기준 {x['rank_step0']}위 → 지금 기준 {x['rank']}위")
+        col.metric(x["gu"], f"부족 {x['rank']}위", f"{x['rank_step0']}위 → {x['rank']}위 (순위 {x['rank_change']}칸 상승)",
+                   delta_color="inverse")
+        col.caption(f"충전기 전체로 세면 {x['rank_step0']}위지만, 지금 기준으로 세면 {x['rank']}위로 올라와요")
 
 # =====================================================================
 # 4. 탭: 순위 / 순위 변화 / 자치구 자세히 / 건수 검증 / 기준과 한계
