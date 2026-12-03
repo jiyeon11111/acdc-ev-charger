@@ -216,6 +216,19 @@ if top:
           if res["total_gu"] > 1 and seoul["per_charger"] else "")
     m4.caption(f"1기당 전기차 {top['per_charger']:.2f}대{vs}")
 
+# 숨은 부족 구: 전체 충전기로 보면 괜찮은데, 지금 기준으로 보면 순위가 크게 오르는 구 (서비스의 핵심 메시지)
+all_status, all_res = ask("/ranking", {**params, "gu": [], "top_n": len(districts)})
+all_items = all_res["items"] if all_status == 200 else []
+hidden = sorted([x for x in all_items if (x["rank_change"] or 0) > 0 and (not gu or x["gu"] in gu)],
+                key=lambda x: -x["rank_change"])[:3]
+if step > 0 and len(districts) > 1 and hidden:
+    st.markdown("**숨은 부족 구** · 충전기 총량으로는 괜찮아 보이지만, 지금 기준으로 보면 부족한 구")
+    cols = st.columns(len(hidden))
+    for col, x in zip(cols, hidden):
+        col.metric(x["gu"], f"{x['rank']}위", f"{x['rank_change']}계단 상승", delta_color="inverse",
+                   help=f"전체 충전기 기준 {x['rank_step0']}위 → 지금 기준 {x['rank']}위")
+        col.caption(f"전체 충전기 기준 {x['rank_step0']}위 → 지금 기준 {x['rank']}위")
+
 # =====================================================================
 # 4. 탭: 순위 / 순위 변화 / 자치구 자세히 / 건수 검증 / 기준과 한계
 # =====================================================================
@@ -271,6 +284,17 @@ with tab1:
             "1기당 전기차": st.column_config.NumberColumn(format="%.2f"),
         })
         st.caption(f"{res['matched_gu']}개 구 중 {res['count']}개 표시 · 사용 불가 비율 = 사용 불가(1·4·5) ÷ 2단계(외부 개방) 충전기")
+        # 보고서에 붙일 수 있게 지금 조건의 전체 순위를 내려받는다 (엑셀에서 한글이 깨지지 않게 utf-8-sig)
+        if all_items:
+            full = pd.DataFrame([{
+                "순위": x["rank"], "자치구": x["gu"], "전기차": x["ev"], "충전기": x["chargers"],
+                "1기당 전기차": x["per_charger"], "전체 충전기 기준 순위": x["rank_step0"],
+                "사용 불가 비율(%)": x["unusable_rate"], "상태 미상(기)": x["status_step2"][config.STATUS_UNKNOWN],
+            } for x in all_items])
+            st.download_button(
+                "지금 조건의 전체 순위 CSV 내려받기", full.to_csv(index=False).encode("utf-8-sig"),
+                file_name=f"급속충전기_부족순위_{step}단계_{fast_kw}kW{'_미상포함' if include_unknown else ''}.csv",
+                mime="text/csv")
 
 with tab2:
     st.markdown("**전체 충전기로 나눈 순위**와 **선택한 단계로 나눈 순위**를 비교한다. "
