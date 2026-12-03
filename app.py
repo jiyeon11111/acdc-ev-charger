@@ -39,6 +39,8 @@ st.markdown("""<style>
     box-shadow: 0 6px 24px rgba(0, 0, 0, 0.18);
 }
 [data-testid='stStatusWidget']:empty {display: none;}
+[data-testid='stStatusWidget'] button {display: none !important;}
+[data-testid='stStatusWidget']:not(:empty)::after {content: '계산 중…'; margin-left: 6px; font-size: 14px; color: #333;}
 </style>""", unsafe_allow_html=True)
 
 
@@ -261,7 +263,8 @@ with tab1:
                 text = alt.Chart(avg).mark_text(color=INK_2, dy=-8, align="left", dx=4).encode(
                     x="x:Q", y=alt.value(0), text="t:N")
                 chart = chart + rule + text
-            st.altair_chart(chart.properties(height=max(170, 34 * len(plot))), width="stretch")
+            # 구가 적어도 이름이 겹치지 않게 막대 한 줄에 높이를 넉넉히 준다
+            st.altair_chart(chart.properties(height=max(240, 40 * len(plot))), width="stretch")
         st.dataframe(df, hide_index=True, width="stretch", column_config={
             "전기차": st.column_config.NumberColumn(format="localized"),
             "충전기": st.column_config.NumberColumn(format="localized"),
