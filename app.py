@@ -1,0 +1,371 @@
+"""Streamlit 화면: 조건을 고르면 API 서버에 묻고, 결과를 요약 카드·막대그래프·표로 보여 준다.
+
+실행 (프로젝트 맨 위 폴더에서, 서버를 먼저 켠 뒤):
+    streamlit run app.py
+
+API 서버가 꺼져 있으면 멈추지 않고 저장된 파일로 같은 계산을 직접 해서 보여 준다.
+(Streamlit 무료 배포처럼 서버를 함께 올릴 수 없는 곳에서도 화면이 뜨게 하기 위해서다.)
+"""
+
+import os
+import time
+
+import altair as alt
+import pandas as pd
+import requests
+import streamlit as st
+from dotenv import load_dotenv
+
+from src import analysis, config, data
+
+load_dotenv()
+API_URL = os.getenv("API_URL", "http://127.0.0.1:8000").rstrip("/")
+
+# 차트 색 (한 가지 색 계열, 서울 평균선은 보조 글자색)
+BAR = "#84b9f3"
+BAR_FOCUS = "#1757ac"
+INK_2 = "#666666"
+STATUS_COLORS = {config.STATUS_OK: "#0aac23", config.STATUS_UNKNOWN: "#fbb315", config.STATUS_BAD: "#dc3c3d"}
+
+st.set_page_config(page_title="서울 급속충전기 부족 순위", layout="wide")
+# 조건을 바꿔 다시 계산하는 동안 화면 전체가 흐려져 멈춘 것처럼 보이지 않게 한다.
+# 실행 중 표시(오른쪽 위 Running 아이콘)는 화면 가운데에 크게 띄워, 계산 중이라는 걸 바로 알 수 있게 한다.
+st.markdown("""<style>
+.stale-element, [data-stale='true'] {opacity: 1 !important; transition: none !important;}
+[data-testid='stStatusWidget'] {
+    position: fixed !important; top: 50% !important; left: 50% !important;
+    transform: translate(-50%, -50%) scale(1.6); z-index: 999999;
+    background: rgba(255, 255, 255, 0.96); padding: 10px 18px; border-radius: 12px;
+    box-shadow: 0 6px 24px rgba(0, 0, 0, 0.18);
+}
+[data-testid='stStatusWidget']:empty {display: none;}
+</style>""", unsafe_allow_html=True)
+
+
+# =====================================================================
+# 1. API에 묻기 (서버가 꺼져 있으면 파일로 직접 계산)
+# =====================================================================
+
+SERVER_CHECK_SECONDS = 30   # 서버가 켜졌는지는 이 간격으로만 다시 확인한다
+
+
+def server_alive():
+    """API 서버가 켜져 있는지 짧게 확인하고 잠시 기억한다.
+    서버가 꺼져 있을 때 매 요청마다 연결을 기다리면(Windows는 한 번에 약 2초) 화면이 멈춘 것처럼 보이기 때문이다."""
+    ss = st.session_state
+    if time.time() - ss.get("_api_checked", 0) < SERVER_CHECK_SECONDS:
+        return ss.get("_api_alive", False)
+    try:
+        requests.get(f"{API_URL}/health", timeout=(0.5, 2))
+        alive = True
+    except requests.RequestException:
+        alive = False
+    ss["_api_checked"], ss["_api_alive"] = time.time(), alive
+    return alive
+
+
+def call_api(path, params=None):
+    """(상태 코드, 응답 본문)을 돌려준다. 서버에 닿지 못하면 (None, None)."""
+    if not server_alive():
+        return None, None
+    try:
+        r = requests.get(f"{API_URL}{path}", params=params, timeout=(1, 15))
+    except requests.RequestException:
+        st.session_state["_api_alive"] = False
+        return None, None
+    try:
+        return r.status_code, r.json()
+    except ValueError:
+        return r.status_code, {"detail": r.text[:300]}
+
+
+def local(path, params):
+    """API와 같은 함수로 직접 계산한다. 응답 모양도 API와 같다."""
+    try:
+        ds = data.load()
+    except data.DataError as e:
+        return 503, {"detail": str(e)}
+    p = dict(params or {})
+    if path == "/meta":
+        return 200, {"data": analysis.data_info(ds), "districts": ds.ev["자치구"].tolist()}
+    if path == "/ranking":
+        names = p.get("gu") or []
+        errors = analysis.validate(ds, step=p["step"], fast_kw=p["fast_kw"], top_n=p["top_n"], gu=names)
+        if errors:
+            return 422, {"detail": errors}
+        return 200, analysis.ranking(ds, step=p["step"], fast_kw=p["fast_kw"],
+                                     include_unknown=p["include_unknown"], gu=names, top_n=p["top_n"])
+    if path.startswith("/districts/"):
+        result = analysis.district(ds, path.split("/", 2)[2], p["fast_kw"], p["include_unknown"])
+        return (200, result) if result else (404, {"detail": "없는 자치구입니다"})
+    if path == "/counts":
+        return 200, analysis.count_check(ds, p["fast_kw"], p["include_unknown"])
+    return 404, {"detail": "알 수 없는 요청"}
+
+
+def ask(path, params=None):
+    status, body = call_api(path, params)
+    if status is None:
+        status, body = local(path, params)
+        st.session_state["source"] = "파일로 직접 계산 (API 서버 꺼짐)"
+    else:
+        st.session_state["source"] = f"API 서버 ({API_URL})"
+    return status, body
+
+
+def show_error(status, body):
+    """422·404·503을 화면에 알기 쉽게 보여 준다. 화면은 멈추지 않는다."""
+    detail = body.get("detail") if isinstance(body, dict) else body
+    if isinstance(detail, list):
+        for d in detail:
+            st.warning(f"{d.get('message')} · 허용: {d.get('allowed', '')}")
+    else:
+        (st.error if status >= 500 else st.warning)(f"{detail}")
+
+
+# =====================================================================
+# 2. 사이드바: 조건 고르기
+# =====================================================================
+
+status, meta = ask("/meta")
+if status != 200:
+    show_error(status, meta)
+    st.stop()
+info = meta["data"]
+districts = meta["districts"]
+
+with st.sidebar:
+    st.header("조건")
+    step = st.radio("어떤 충전기로 계산할까?", options=[0, 1, 2, 3], index=3,
+                    format_func=lambda s: f"{s} {config.STEPS[s]}" + (" (기본)" if s == 3 else ""),
+                    help="아래로 갈수록 한 번 더 거른다. 0 전체 → 1 급속만 → 2 그중 외부인이 쓸 수 있는 것 → "
+                         "3 그중 정상 작동하는 것. 3이 '실제로 쓸 수 있는 급속충전기'다.")
+    fast_kw = st.radio("급속 기준", options=list(config.FAST_KW_CHOICES),
+                       index=config.FAST_KW_CHOICES.index(config.DEFAULT_FAST_KW),
+                       format_func=lambda k: f"{k}kW 이상", horizontal=True, disabled=step == 0,
+                       help="0 전체 단계에서는 급속 여부를 따지지 않아 쓰지 않는다." if step == 0 else None)
+    include_unknown = st.toggle("상태 미상도 정상으로 보기", value=False, disabled=step < 3,
+                                help="상태 미상 = 대표 상태 0(알수없음)·9(상태미확인). 기본은 뺀다. "
+                                     "켜면 작동 여부를 모르는 충전기도 쓸 수 있다고 본다.")
+    gu = st.multiselect("자치구 (비우면 전체)", options=districts, placeholder="전체 자치구")
+    if len(districts) > 1:
+        top_n = st.slider("상위 몇 개 구", config.TOP_N_MIN, len(districts), min(config.DEFAULT_TOP_N, len(districts)))
+    else:
+        top_n = 1
+        st.caption("샘플 데이터에는 자치구가 하나뿐이라 상위 N은 1로 고정했다.")
+
+params = {"step": step, "fast_kw": fast_kw, "include_unknown": include_unknown, "gu": gu, "top_n": top_n}
+status, res = ask("/ranking", params)
+
+# =====================================================================
+# 3. 머리말: 질문, 데이터 기준, 계산 기준
+# =====================================================================
+
+st.title("급속충전기, 서울 어느 구에 먼저 더 놓아야 할까?")
+st.caption("‘실제로 쓸 수 있는’ 급속충전기(급속 · 외부 개방 · 정상 작동) 1기당 전기차가 많을수록 충전기가 부족한 구다.")
+st.markdown(f"**데이터** · 충전기: {info['charger_collected']} · 전기차: {info['ev_base_month']} 등록 기준 · "
+            f"**{info['label']}**")
+if info["mode"] == "sample":
+    st.info("인증키 없이 샘플 데이터(**강남구**)로 실행 중이다. 서울 25개 구 전체를 보려면 "
+            "`data/processed/`에 확정 파일을 넣거나 인증키로 수집한다 (README 참고).")
+with st.sidebar:
+    st.divider()
+    st.caption(f"계산: {st.session_state.get('source', '')}")
+
+if status != 200:
+    show_error(status, res)
+    st.stop()
+
+c = res["criteria"]
+st.markdown(f"> **지금 기준** · {c['summary']}  \n> {c['unknown_rule']}")
+with st.expander("기준 자세히"):
+    lines = [f"- **계산**: {c['metric']}"]
+    if step >= 1:
+        lines.append(f"- **급속**: {c['fast_rule']}")
+    if step >= 2:
+        lines.append("- **외부 개방**: 이용 제한이 없는 충전기만 (limitYn = N). 입주민·직원 전용은 뺀다")
+    if step >= 3:
+        lines.append(f"- **정상 작동**: {c['status_rule']}")
+        lines.append(f"- {c['bad_rule']}")
+    st.markdown("\n".join(lines))
+
+seoul = res["seoul"]
+items = res["items"]
+ranked = [x for x in items if not x["no_charger"] and x["per_charger"]]
+if res["total_gu"] > 1 and ranked and seoul["per_charger"]:
+    first = ranked[:3]
+    names = " · ".join(f"**{x['gu']}**" for x in first)
+    times = first[0]["per_charger"] / seoul["per_charger"]
+    lead = (f"선택한 구 중 가장 부족한 {first[0]['gu']}(서울 {first[0]['rank']}위)는" if gu
+            else f"1위 {first[0]['gu']}는")
+    st.success(f"지금 기준으로 {'선택한 구 중 ' if gu else ''}충전기를 먼저 늘릴 곳은 {names} 순입니다. "
+               f"{lead} 충전기 1대가 전기차 {first[0]['per_charger']:.1f}대를 감당해 "
+               f"서울 평균({seoul['per_charger']:.1f}대)의 {times:.1f}배입니다.")
+m1, m2, m3, m4 = st.columns(4)
+m1.metric("전기차 등록대수", f"{seoul['ev']:,}대")
+m2.metric(f"{step}단계({config.STEPS[step]}) 충전기", f"{seoul['chargers']:,}기")
+m3.metric("1기당 전기차 (선택 기준)", f"{seoul['per_charger']:.2f}대" if seoul["per_charger"] else "충전기 없음",
+          help="전체(삭제 제외) 충전기로 나누면 아래 값이다. 같은 차를 무엇으로 나누느냐에 따라 달라진다.")
+m3.caption(f"전체 충전기 기준이면 {seoul['per_charger_step0']:.2f}대 ({seoul['chargers_step0']:,}기)")
+top = next((x for x in items if not x["no_charger"]), None)
+m4.metric("가장 부족한 구 (표시한 구 중)", top["gu"] if top else "-")
+if top:
+    vs = (f" · 서울 평균의 {top['per_charger'] / seoul['per_charger']:.1f}배"
+          if res["total_gu"] > 1 and seoul["per_charger"] else "")
+    m4.caption(f"1기당 전기차 {top['per_charger']:.2f}대{vs}")
+
+# =====================================================================
+# 4. 탭: 순위 / 순위 변화 / 자치구 자세히 / 건수 검증 / 기준과 한계
+# =====================================================================
+
+tab1, tab2, tab3, tab4, tab5 = st.tabs(["순위", "순위 변화", "자치구 자세히", "건수 검증", "기준과 한계"])
+
+with tab1:
+    if not items:
+        st.info(res["message"] or "조건에 맞는 자치구가 없습니다")
+    else:
+        none = [x["gu"] for x in items if x["no_charger"]]
+        if none:
+            st.warning(f"충전기 없음 (0기라 나눌 수 없어 맨 위에 둔다): {', '.join(none)}")
+        df = pd.DataFrame([{
+            "순위": x["rank"], "자치구": x["gu"], "전기차": x["ev"], "충전기": x["chargers"],
+            "1기당 전기차": x["per_charger"], "사용 불가 비율(%)": x["unusable_rate"],
+            "상태 미상(기)": x["status_step2"][config.STATUS_UNKNOWN],
+        } for x in items])
+        plot = df.dropna(subset=["1기당 전기차"]).copy()
+        compare = bool(seoul["per_charger"] and res["total_gu"] > 1)
+        plot["구분"] = (plot["1기당 전기차"] > seoul["per_charger"]).map(
+            {True: "서울 평균보다 부족", False: "서울 평균 이하"}) if compare else "선택한 구"
+        # 색을 나누면 sort="-x"가 풀려 가나다순이 되므로, 값이 큰 순서를 직접 넘긴다
+        order = plot.sort_values("1기당 전기차", ascending=False)["자치구"].tolist()
+        if not plot.empty:
+            st.markdown("**충전기 1대가 감당하는 전기차 수** (막대가 길수록 충전기가 부족)")
+            if compare:
+                st.caption("진한 막대 = 서울 평균보다 부족한 구")
+            bars = alt.Chart(plot).mark_bar(cornerRadiusEnd=4).encode(
+                x=alt.X("1기당 전기차:Q", title="충전기 1대당 전기차(대)"),
+                color=alt.Color("구분:N", legend=None, scale=alt.Scale(
+                    domain=["서울 평균보다 부족", "서울 평균 이하", "선택한 구"],
+                    range=[BAR_FOCUS, BAR, BAR_FOCUS])),
+                # labelOverlap=False: 막대가 많아도 자치구 이름을 건너뛰지 않고 모두 쓴다
+                y=alt.Y("자치구:N", sort=order, title=None, axis=alt.Axis(labelOverlap=False, labelFontSize=13)),
+                tooltip=["순위", "자치구", alt.Tooltip("전기차:Q", format=","), "충전기",
+                         alt.Tooltip("1기당 전기차:Q", format=".2f"), "사용 불가 비율(%)"],
+            )
+            labels = bars.mark_text(align="left", dx=4).encode(
+                text=alt.Text("1기당 전기차:Q", format=".2f"), color=alt.value("#191919"))
+            chart = bars + labels
+            if seoul["per_charger"] and res["total_gu"] > 1:
+                avg = pd.DataFrame({"x": [seoul["per_charger"]], "t": [f"서울 평균 {seoul['per_charger']:.1f}"]})
+                rule = alt.Chart(avg).mark_rule(color=INK_2, strokeDash=[4, 3], strokeWidth=2).encode(x="x:Q")
+                text = alt.Chart(avg).mark_text(color=INK_2, dy=-8, align="left", dx=4).encode(
+                    x="x:Q", y=alt.value(0), text="t:N")
+                chart = chart + rule + text
+            st.altair_chart(chart.properties(height=max(170, 34 * len(plot))), width="stretch")
+        st.dataframe(df, hide_index=True, width="stretch", column_config={
+            "전기차": st.column_config.NumberColumn(format="localized"),
+            "충전기": st.column_config.NumberColumn(format="localized"),
+            "1기당 전기차": st.column_config.NumberColumn(format="%.2f"),
+        })
+        st.caption(f"{res['matched_gu']}개 구 중 {res['count']}개 표시 · 사용 불가 비율 = 사용 불가(1·4·5) ÷ 2단계(외부 개방) 충전기")
+
+with tab2:
+    st.markdown("**전체 충전기로 나눈 순위**와 **선택한 단계로 나눈 순위**를 비교한다. "
+                "▲가 크면 충전기 총량으로는 괜찮아 보여도 실제로 쓸 수 있는 충전기는 부족한 ‘숨은 부족 구’다.")
+    rows = [{
+        "자치구": x["gu"],
+        "전체 기준 1기당": x["per_charger_step0"], "전체 기준 순위": x["rank_step0"],
+        "선택 기준 1기당": x["per_charger"], "선택 기준 순위": x["rank"],
+        "변화": ("-" if x["rank_change"] in (None, 0) else
+                 (f"▲{x['rank_change']}" if x["rank_change"] > 0 else f"▼{-x['rank_change']}")),
+    } for x in items]
+    if rows:
+        st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+    else:
+        st.info("조건에 맞는 자치구가 없습니다")
+
+with tab3:
+    default = "강남구" if "강남구" in districts else districts[0]
+    name = st.selectbox("자치구", districts, index=districts.index(default))
+    s3, d = ask(f"/districts/{name}", {"fast_kw": fast_kw, "include_unknown": include_unknown})
+    if s3 != 200:
+        show_error(s3, d)
+    else:
+        a, b, cc = st.columns(3)
+        last = d["funnel"][-1]
+        a.metric("전기차", f"{d['ev']:,}대")
+        b.metric("쓸 수 있는 급속충전기", f"{d['usable_total']:,}기")
+        cc.metric("1기당 전기차", f"{last['per_charger']:.2f}대" if last["per_charger"] else "충전기 없음")
+        fdf = pd.DataFrame(d["funnel"])
+        funnel = alt.Chart(fdf).mark_bar(cornerRadiusEnd=4, color=BAR_FOCUS).encode(
+            x=alt.X("remain:Q", title="남은 충전기(기)"),
+            y=alt.Y("step:N", sort=None, title=None, axis=alt.Axis(labelOverlap=False, labelFontSize=13)),
+            tooltip=[alt.Tooltip("step", title="단계"), alt.Tooltip("remain", title="남음", format=","),
+                     alt.Tooltip("removed", title="뺌", format=","), alt.Tooltip("reason", title="뺀 이유")],
+        )
+        st.altair_chart((funnel + funnel.mark_text(align="left", dx=4, color="#191919").encode(
+            text=alt.Text("remain:Q", format=","))).properties(height=200), width="stretch")
+        table = fdf.copy()
+        table["per_charger"] = table["per_charger"].map(lambda v: "-" if v is None or pd.isna(v) else f"{v:.2f}")
+        st.dataframe(table.rename(columns={"step": "단계", "remain": "남음", "removed": "뺌", "reason": "뺀 이유",
+                                           "per_charger": "1기당 전기차"}), hide_index=True, width="stretch",
+                     column_config={"남음": st.column_config.NumberColumn(format="localized"),
+                                    "뺌": st.column_config.NumberColumn(format="localized")})
+        left, right = st.columns(2)
+        with left:
+            st.markdown("**2단계(외부 개방) 충전기 상태**")
+            st.dataframe(pd.DataFrame(d["status_step2"]).rename(columns={
+                "stat": "코드", "name": "상태", "group": "묶음", "count": "기"}), hide_index=True, width="stretch")
+        with right:
+            st.markdown("**이용 제한 사유 상위 5개 (급속 중 limitYn = Y)**")
+            if d["limit_reasons"]:
+                st.dataframe(pd.DataFrame(d["limit_reasons"]).rename(columns={"reason": "사유", "count": "기"}),
+                             hide_index=True, width="stretch")
+            else:
+                st.info("이용 제한 충전기가 없습니다")
+        with st.expander(f"쓸 수 있는 급속충전기 목록 ({d['usable_total']}기 중 최대 100기)"):
+            st.dataframe(pd.DataFrame(d["usable_chargers"]), hide_index=True, width="stretch")
+
+with tab4:
+    s4, k = ask("/counts", {"fast_kw": fast_kw, "include_unknown": include_unknown})
+    if s4 != 200:
+        show_error(s4, k)
+    else:
+        st.markdown(f"**확정 파일** · {k['confirm']['rows']:,}기 (충전소ID+충전기ID 고유 {k['confirm']['keys_unique']:,}기, "
+                    f"중복 {k['confirm']['duplicates']}) · **구 코드 확인** {k['gu_code_check']['formula']} (성공 + 실패)")
+        st.dataframe(pd.DataFrame(k["stages"]).rename(columns={
+            "step": "단계", "formula": "원본 − 제거 = 정리 후", "reason": "뺀 이유",
+            "gu_sum": "구별 합", "gu_sum_ok": "구별 합 = 전체"})[
+            ["단계", "원본 − 제거 = 정리 후", "뺀 이유", "구별 합", "구별 합 = 전체"]],
+            hide_index=True, width="stretch",
+            column_config={"구별 합": st.column_config.NumberColumn(format="localized")})
+        s = k["status_step2"]
+        st.markdown(f"**2단계 상태 나누기** · {s['formula']} → {'맞음' if s['check'] else '다름'}")
+        mg = k["merge"]
+        st.markdown(f"**결합 (자치구 코드)** · {mg['formula']} · 한쪽에만 있는 코드: "
+                    f"전기차에만 {mg['ev_only'] or '없음'}, 충전기에만 {mg['charger_only'] or '없음'}  \n"
+                    f"결합 전후 합계 · 전기차 {mg['ev_before']:,} = {mg['ev_after']:,}대 · "
+                    f"정상 작동 충전기 {mg['step3_before']:,} = {mg['step3_after']:,}기")
+        h = k["hand_calc"]
+        st.success(f"손계산 ({h['gu']}): {h['formula']}")
+
+with tab5:
+    st.markdown("""
+**‘실제로 쓸 수 있는’ 충전기** = 아래 네 단계를 모두 통과한 충전기
+
+| 단계 | 남기는 조건 | 이유 |
+|---|---|---|
+| 0 전체 | 삭제되지 않음 (delYn = N) | 철거·등록 해제된 충전기는 없다 |
+| 1 급속 | 출력 50kW 이상 (출력이 비면 타입으로 판단) | 2026년 8월 공공충전요금 5단계의 급속 구간 |
+| 2 외부 개방 | 이용 제한 없음 (limitYn = N) | 입주민·직원·버스 전용은 일반 운전자가 못 쓴다 |
+| 3 정상 작동 | 대표 상태 2·3·6 | 고장·점검·통신이상은 못 쓰고, 상태 미상은 확인이 안 된다 |
+
+- **대표 상태**: 충전기 상태는 부를 때마다 바뀐다. 2026-11-26 10:57·16:51 두 번 받아 가장 많이 나온 상태를 쓰고, 동률이면 최근(2회차) 값을 썼다.
+- **상태 미상(0·9)**: 사용 가능으로도 사용 불가로도 넣지 않고 따로 센다. 기본은 빼고 계산하며, 왼쪽 스위치로 넣어 볼 수 있다.
+
+**한계**
+- 전기차는 **등록지** 기준이다. 법인·리스 차가 많은 구는 실제 충전 수요보다 많아 보일 수 있다 (예: 강남구 9월 16,936대 → 10월 14,325대).
+- 충전기(11/26)와 등록대수(10월 말)의 시점이 다르다. 상태는 두 번 관측한 대표값이라 그 사이의 변화는 모른다.
+- 서울시 공식 통계(충전기 1기당 1.4대)는 집계 범위가 달라 직접 비교하지 않는다.
+- 이 지표는 ‘어디가 부족한가’를 보여 줄 뿐, 설치 가능한 부지·전력 용량·교통량은 담지 않는다.
+""")

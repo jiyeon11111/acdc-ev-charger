@@ -1,0 +1,15 @@
+{
+  "charger_source": "한국환경공단 전기자동차 충전소 정보 API (공공데이터포털 15076352, getChargerInfo, zcode=11 서울)",
+  "charger_collected": "2026-11-26 10:57 · 16:51 (2회 수집 후 확정)",
+  "rounds": [
+    {"round": 1, "time": "2026-11-26 10:57", "totalCount": 76619, "rows": 76619, "missing_key": 0, "duplicates": 0},
+    {"round": 2, "time": "2026-11-26 16:51", "totalCount": 76623, "rows": 76623, "missing_key": 0, "duplicates": 0}
+  ],
+  "union": 76626,
+  "confirmed": 76623,
+  "dropped_not_in_last_round": 3,
+  "observations": {"2": 76616, "1": 7},
+  "rep_stat_rule": "stat 코드 최빈값, 동률이면 최근 회차(2회차) 값, 최소 1회 관측",
+  "ev_source": "서울 열린데이터광장 '서울시 행정동별 연료별 자동차 등록현황' (연료 = 전기, 소계·총계 제외 후 자치구별 합산)",
+  "ev_base_month": "2026년 10월 말"
+}
