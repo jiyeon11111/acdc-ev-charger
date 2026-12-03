@@ -267,15 +267,25 @@ with tab1:
                 tooltip=["순위", "자치구", alt.Tooltip("전기차:Q", format=","), "충전기",
                          alt.Tooltip("1기당 전기차:Q", format=".2f"), "사용 불가 비율(%)"],
             )
-            labels = bars.mark_text(align="left", dx=4).encode(
+            # 값 숫자는 막대 안쪽 끝에 쓴다. 평균선이 숫자를 가로지르지 않게 하기 위해서다.
+            # 막대가 너무 짧아 숫자가 안 들어가면 그 막대만 바깥에 쓴다.
+            top = plot["1기당 전기차"].max()
+            plot["안쪽"] = plot["1기당 전기차"] >= top * 0.12
+            plot["글자색"] = [("#ffffff" if g != "서울 평균 이하" else "#191919") if inside else "#191919"
+                           for g, inside in zip(plot["구분"], plot["안쪽"])]
+            bars = bars.properties(data=plot)
+            inner = bars.transform_filter("datum['안쪽']").mark_text(align="right", dx=-6).encode(
+                text=alt.Text("1기당 전기차:Q", format=".2f"), color=alt.Color("글자색:N", scale=None))
+            outer = bars.transform_filter("!datum['안쪽']").mark_text(align="left", dx=4).encode(
                 text=alt.Text("1기당 전기차:Q", format=".2f"), color=alt.value("#191919"))
-            chart = bars + labels
+            chart = bars + inner + outer
             if seoul["per_charger"] and res["total_gu"] > 1:
                 avg = pd.DataFrame({"x": [seoul["per_charger"]], "t": [f"서울 평균 {seoul['per_charger']:.1f}"]})
                 rule = alt.Chart(avg).mark_rule(color=INK_2, strokeDash=[4, 3], strokeWidth=2).encode(x="x:Q")
                 text = alt.Chart(avg).mark_text(color=INK_2, dy=-8, align="left", dx=4).encode(
                     x="x:Q", y=alt.value(0), text="t:N")
-                chart = chart + rule + text
+                # 평균선을 먼저 그려 막대 뒤로 보낸다 (막대 사이 틈으로 선이 보인다)
+                chart = rule + text + chart
             # 구가 적어도 이름이 겹치지 않게 막대 한 줄에 높이를 넉넉히 준다
             st.altair_chart(chart.properties(height=max(240, 40 * len(plot))), width="stretch")
         st.dataframe(df, hide_index=True, width="stretch", column_config={
@@ -307,7 +317,10 @@ with tab2:
                  (f"▲{x['rank_change']}" if x["rank_change"] > 0 else f"▼{-x['rank_change']}")),
     } for x in items]
     if rows:
-        st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+        st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch", column_config={
+            "전체 기준 1기당": st.column_config.NumberColumn(format="%.2f"),
+            "선택 기준 1기당": st.column_config.NumberColumn(format="%.2f"),
+        })
     else:
         st.info("조건에 맞는 자치구가 없습니다")
 
@@ -358,6 +371,8 @@ with tab4:
     if s4 != 200:
         show_error(s4, k)
     else:
+        st.caption(f"이 탭은 왼쪽에서 고른 단계와 관계없이 0~3단계 전체를 확인합니다 "
+                   f"(급속 기준 {fast_kw}kW). 아래 손계산도 3단계(정상 작동) 기준입니다.")
         st.markdown(f"**확정 파일** · {k['confirm']['rows']:,}기 (충전소ID+충전기ID 고유 {k['confirm']['keys_unique']:,}기, "
                     f"중복 {k['confirm']['duplicates']}) · **구 코드 확인** {k['gu_code_check']['formula']} (성공 + 실패)")
         st.dataframe(pd.DataFrame(k["stages"]).rename(columns={
@@ -377,13 +392,14 @@ with tab4:
         st.success(f"손계산 ({h['gu']}): {h['formula']}")
 
 with tab5:
-    st.markdown("""
+    kw_rule = f"출력 {fast_kw}kW 이상" + ("" if fast_kw == 50 else " (기본은 50kW)")
+    st.markdown(f"""
 **‘실제로 쓸 수 있는’ 충전기** = 아래 네 단계를 모두 통과한 충전기
 
 | 단계 | 남기는 조건 | 이유 |
 |---|---|---|
 | 0 전체 | 삭제되지 않음 (delYn = N) | 철거·등록 해제된 충전기는 없다 |
-| 1 급속 | 출력 50kW 이상 (출력이 비면 타입으로 판단) | 2026년 8월 공공충전요금 5단계의 급속 구간 |
+| 1 급속 | {kw_rule}, 출력이 비면 타입으로 판단 | 기본 50kW는 2026년 8월 공공충전요금 5단계의 급속 구간 |
 | 2 외부 개방 | 이용 제한 없음 (limitYn = N) | 입주민·직원·버스 전용은 일반 운전자가 못 쓴다 |
 | 3 정상 작동 | 대표 상태 2·3·6 | 고장·점검·통신이상은 못 쓰고, 상태 미상은 확인이 안 된다 |
 
