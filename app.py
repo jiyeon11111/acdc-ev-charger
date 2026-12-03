@@ -9,6 +9,7 @@ API 서버가 꺼져 있으면 멈추지 않고 저장된 파일로 같은 계�
 
 import os
 import time
+from pathlib import Path
 
 import altair as alt
 import pandas as pd
@@ -27,7 +28,13 @@ BAR_FOCUS = "#1757ac"
 INK_2 = "#666666"
 STATUS_COLORS = {config.STATUS_OK: "#0aac23", config.STATUS_UNKNOWN: "#fbb315", config.STATUS_BAD: "#dc3c3d"}
 
-st.set_page_config(page_title="서울 급속충전기 부족 순위", layout="wide")
+# 로고 파일 (실행 위치와 상관없이 app.py 옆의 assets 폴더에서 찾는다)
+ASSETS = Path(__file__).parent / "assets"
+LOGO = ASSETS / "logo.png"
+ICON = ASSETS / "icon.png"
+
+st.set_page_config(page_title="AC/DC · 서울 급속충전기 부족 순위", layout="wide",
+                   page_icon=str(ICON) if ICON.exists() else None)
 # 조건을 바꿔 다시 계산하는 동안 화면 전체가 흐려져 멈춘 것처럼 보이지 않게 한다.
 # 실행 중 표시(오른쪽 위 Running 아이콘)는 화면 가운데에 크게 띄워, 계산 중이라는 걸 바로 알 수 있게 한다.
 st.markdown("""<style>
@@ -41,6 +48,9 @@ st.markdown("""<style>
 [data-testid='stStatusWidget']:empty {display: none;}
 [data-testid='stStatusWidget'] button {display: none !important;}
 [data-testid='stStatusWidget']:not(:empty)::after {content: '계산 중…'; margin-left: 6px; font-size: 14px; color: #333;}
+/* 기본 위쪽 여백(약 6rem)을 줄여 제목이 바로 보이게 한다 */
+[data-testid='stMainBlockContainer'], .block-container {padding-top: 3rem !important;}
+[data-testid='stSidebarUserContent'] {padding-top: 1rem !important;}
 </style>""", unsafe_allow_html=True)
 
 
@@ -137,6 +147,8 @@ info = meta["data"]
 districts = meta["districts"]
 
 with st.sidebar:
+    if LOGO.exists():
+        st.image(str(LOGO), width=240)
     st.header("조건")
     step = st.radio("어떤 충전기로 계산할까?", options=[0, 1, 2, 3], index=3,
                     format_func=lambda s: f"{s} {config.STEPS[s]}" + (" (기본)" if s == 3 else ""),

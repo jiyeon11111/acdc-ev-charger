@@ -1,2 +1,7 @@
 [browser]
 gatherUsageStats = false
+
+# 브랜드 색: 버튼·슬라이더·탭 밑줄은 로고의 초록, 글자는 거의 검정
+[theme]
+primaryColor = "#1FA971"
+textColor = "#191919"
