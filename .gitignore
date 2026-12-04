@@ -1,9 +1,10 @@
 # 인증키
 .env
 
-# 용량이 큰 데이터: 수집 회차 파일과 서울 전체 확정 파일 (샘플만 data/sample 에 올린다)
+# 수집 회차 원본은 올리지 않는다. 서울 전체 확정 파일(14MB)은 교차 실행을 위해 올린다.
 data/raw/
 data/processed/chargers_*.csv
+!data/processed/chargers_seoul_final.csv
 
 # 파이썬·도구가 자동으로 만드는 것
 __pycache__/

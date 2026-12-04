@@ -180,8 +180,8 @@ st.caption("‘실제로 쓸 수 있는’ 급속충전기(급속 · 외부 개�
 st.markdown(f"**데이터** · 충전기: {info['charger_collected']} · 전기차: {info['ev_base_month']} 등록 기준 · "
             f"**{info['label']}**")
 if info["mode"] == "sample":
-    st.info("인증키 없이 샘플 데이터(**강남구**)로 실행 중이다. 서울 25개 구 전체를 보려면 "
-            "`data/processed/`에 확정 파일을 넣거나 인증키로 수집한다 (README 참고).")
+    st.info("샘플 데이터(**강남구**)로 실행 중이다. 서울 25개 구 전체를 보려면 "
+            "DATA_MODE 설정을 지우고 다시 실행한다 (README 참고).")
 with st.sidebar:
     st.divider()
     st.caption(f"계산: {st.session_state.get('source', '')}")

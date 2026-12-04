@@ -11,11 +11,11 @@ ROOT = Path(__file__).resolve().parents[1]
 DATA = ROOT / "data"
 
 # ── 데이터 파일 위치 ──────────────────────────────────────────────
-# 서울 전체: 인증키로 수집·확정한 파일 (용량이 커서 GitHub에는 올리지 않는다)
+# 서울 전체: 인증키로 수집·확정한 파일 (14MB, 인증키 없이 같은 숫자를 내도록 GitHub에 함께 올린다)
 FULL_CHARGERS = DATA / "processed" / "chargers_seoul_final.csv"
 FULL_EV = DATA / "processed" / "ev_by_gu_2026-10.csv"
 FULL_META = DATA / "processed" / "final_meta.json"
-# 샘플: 인증키 없이 실행할 때 쓰는 강남구 데이터 (GitHub에 올린다)
+# 샘플: 더 가볍게 실행할 때 쓰는 강남구 데이터 (DATA_MODE=sample)
 SAMPLE_CHARGERS = DATA / "sample" / "chargers_gangnam_sample.csv"
 SAMPLE_EV = DATA / "sample" / "ev_gangnam_2026-10.csv"
 SAMPLE_META = DATA / "sample" / "meta.json"
