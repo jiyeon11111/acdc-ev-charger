@@ -19,7 +19,7 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
-from src import analysis, config, data
+from src import analysis, config, data, official, sites
 
 app = FastAPI(
     title="서울 급속충전기 부족 순위 API",
@@ -141,3 +141,30 @@ def counts(
     if errors:
         raise HTTPException(status_code=422, detail=errors)
     return analysis.count_check(ds, fast_kw=fast_kw, include_unknown=include_unknown)
+
+
+@app.get("/official")
+def official_compare(
+    fast_kw: Annotated[int, Query(description="급속 기준 kW: 30, 50, 100")] = config.DEFAULT_FAST_KW,
+    include_unknown: bool = False,
+):
+    """서울시 집계(콘센트형 포함)와 우리 데이터(API 등록 충전기)를 같은 범위로 대조한다."""
+    ds = get_dataset()
+    errors = analysis.validate(ds, fast_kw=fast_kw)
+    if errors:
+        raise HTTPException(status_code=422, detail=errors)
+    return official.compare(ds, fast_kw=fast_kw, include_unknown=include_unknown)
+
+
+@app.get("/sites")
+def site_candidates(
+    step: Annotated[int, Query(description="필터 단계 0~3")] = config.DEFAULT_STEP,
+    fast_kw: Annotated[int, Query(description="급속 기준 kW: 30, 50, 100")] = config.DEFAULT_FAST_KW,
+    include_unknown: bool = False,
+):
+    """설치 후보 부지: 충전기 부족 순위에 자치구별 공영 노외주차장(개소 · 면수)을 붙여 세 묶음으로 나눈다."""
+    ds = get_dataset()
+    errors = analysis.validate(ds, step=step, fast_kw=fast_kw)
+    if errors:
+        raise HTTPException(status_code=422, detail=errors)
+    return sites.compare(ds, step=step, fast_kw=fast_kw, include_unknown=include_unknown)

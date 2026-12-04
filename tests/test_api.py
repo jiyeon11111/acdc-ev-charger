@@ -75,3 +75,21 @@ def test_counts():
 def test_meta():
     body = client.get("/meta").json()
     assert body["districts"] == ["강남구"] and body["fast_kw_choices"] == [30, 50, 100]
+
+
+def test_official_in_sample_mode():
+    r = client.get("/official")
+    assert r.status_code == 200 and r.json()["available"] is False
+
+
+def test_official_bad_kw():
+    assert client.get("/official", params={"fast_kw": 70}).status_code == 422
+
+
+def test_sites_in_sample_mode():
+    r = client.get("/sites")
+    assert r.status_code == 200 and r.json()["available"] is False
+
+
+def test_sites_bad_step():
+    assert client.get("/sites", params={"step": 7}).status_code == 422

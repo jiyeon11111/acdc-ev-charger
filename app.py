@@ -7,6 +7,7 @@ API 서버가 꺼져 있으면 멈추지 않고 저장된 파일로 같은 계�
 (Streamlit 무료 배포처럼 서버를 함께 올릴 수 없는 곳에서도 화면이 뜨게 하기 위해서다.)
 """
 
+import math
 import os
 import time
 from pathlib import Path
@@ -17,7 +18,7 @@ import requests
 import streamlit as st
 from dotenv import load_dotenv
 
-from src import analysis, config, data
+from src import analysis, config, data, official, sites
 
 load_dotenv()
 API_URL = os.getenv("API_URL", "http://127.0.0.1:8000").rstrip("/")
@@ -27,6 +28,51 @@ BAR = "#84b9f3"
 BAR_FOCUS = "#1757ac"
 INK_2 = "#666666"
 STATUS_COLORS = {config.STATUS_OK: "#0aac23", config.STATUS_UNKNOWN: "#fbb315", config.STATUS_BAD: "#dc3c3d"}
+
+
+def label_positions(points, x_max, y_max, width=900, height=380, font=11):
+    """산점도 이름표가 겹치지 않게 점마다 오른쪽 · 왼쪽 · 위 · 아래 중 빈 자리를 고른다.
+
+    points: (이름, x, y, 우선순위) 목록. 우선순위가 낮은 점부터 자리를 잡는다.
+    화면 폭을 넉넉히 900px로 가정한다. 실제 화면이 더 넓으면 점 사이가 벌어져 덜 겹친다.
+    """
+    sx, sy = width / x_max, height / y_max
+    centers = {name: (x * sx, height - y * sy) for name, x, y, _ in points}
+    taken = [(cx - 7, cy - 7, cx + 7, cy + 7) for cx, cy in centers.values()]
+
+    def overlap(a, b):
+        w, h = min(a[2], b[2]) - max(a[0], b[0]), min(a[3], b[3]) - max(a[1], b[1])
+        return w * h if w > 0 and h > 0 else 0
+
+    out = {}
+    for name, _, y, _ in sorted(points, key=lambda p: (p[3], -p[2])):
+        cx, cy = centers[name]
+        w, h = font * len(name) + 2, font + 3
+        boxes = {
+            "right": (cx + 8, cy - h / 2, cx + 8 + w, cy + h / 2),
+            "left": (cx - 8 - w, cy - h / 2, cx - 8, cy + h / 2),
+            "top": (cx - w / 2, cy - 9 - h, cx + w / 2, cy - 9),
+            "bottom": (cx - w / 2, cy + 9, cx + w / 2, cy + 9 + h),
+        }
+        best = None
+        for pos, b in boxes.items():
+            outside = b[0] < 0 or b[2] > width or b[1] < 0 or b[3] > height
+            cost = 1e9 if outside else sum(overlap(b, t) for t in taken)
+            if best is None or cost < best[0]:
+                best = (cost, pos, b)
+            if cost == 0:
+                break
+        out[name] = best[1]
+        taken.append(best[2])
+    return out
+
+
+LABEL_MARKS = {
+    "right": {"align": "left", "baseline": "middle", "dx": 8},
+    "left": {"align": "right", "baseline": "middle", "dx": -8},
+    "top": {"align": "center", "baseline": "bottom", "dy": -9},
+    "bottom": {"align": "center", "baseline": "top", "dy": 9},
+}
 
 # 로고 파일 (실행 위치와 상관없이 app.py 옆의 assets 폴더에서 찾는다)
 ASSETS = Path(__file__).parent / "assets"
@@ -112,6 +158,10 @@ def local(path, params):
         return (200, result) if result else (404, {"detail": "없는 자치구입니다"})
     if path == "/counts":
         return 200, analysis.count_check(ds, p["fast_kw"], p["include_unknown"])
+    if path == "/official":
+        return 200, official.compare(ds, p["fast_kw"], p["include_unknown"])
+    if path == "/sites":
+        return 200, sites.compare(ds, p["step"], p["fast_kw"], p["include_unknown"])
     return 404, {"detail": "알 수 없는 요청"}
 
 
@@ -242,10 +292,10 @@ if step > 0 and len(districts) > 1 and hidden:
         col.caption(f"충전기 전체로 세면 {x['rank_step0']}위지만, 지금 기준으로 세면 {x['rank']}위로 올라와요")
 
 # =====================================================================
-# 4. 탭: 순위 / 순위 변화 / 자치구 자세히 / 건수 검증 / 기준과 한계
+# 4. 탭: 순위 / 순위 변화 / 설치 후보 부지 / 자치구 자세히 / 건수 검증 / 기준과 한계
 # =====================================================================
 
-tab1, tab2, tab3, tab4, tab5 = st.tabs(["순위", "순위 변화", "자치구 자세히", "건수 검증", "기준과 한계"])
+tab1, tab2, tab_site, tab3, tab4, tab5 = st.tabs(["순위", "순위 변화", "설치 후보 부지", "자치구 자세히", "건수 검증", "기준과 한계"])
 
 with tab1:
     if not items:
@@ -336,6 +386,59 @@ with tab2:
     else:
         st.info("조건에 맞는 자치구가 없습니다")
 
+with tab_site:
+    s_status, sv = ask("/sites", {"step": step, "fast_kw": fast_kw, "include_unknown": include_unknown})
+    if s_status != 200:
+        show_error(s_status, sv)
+    elif not sv.get("available"):
+        st.info(sv.get("message", ""))
+    else:
+        st.markdown("**충전기가 부족한 구에, 공공이 바로 쓸 수 있는 부지도 있는가** · "
+                    "부족 순위에 자치구별 공영 노외주차장(시영 + 구영)을 붙였다.")
+        c1, c2 = st.columns(2)
+        c1.success(f"**{sites.GROUP_READY}** ({len(sv['ready'])}개 구) · " + (" · ".join(sv["ready"]) or "없음"))
+        c2.warning(f"**{sites.GROUP_SITE}** ({len(sv['site_first'])}개 구) · " + (" · ".join(sv["site_first"]) or "없음"))
+        st.caption(sv["rule"])
+        sdf = pd.DataFrame(sv["items"])
+        colors = alt.Scale(domain=[sites.GROUP_READY, sites.GROUP_SITE, sites.GROUP_OK],
+                           range=[BAR_FOCUS, "#DC3C3D", "#B8C2CB"])
+        plot = sdf.dropna(subset=["1기당 전기차"]).copy()
+        # 축 범위를 직접 정해야 이름표 자리 계산과 실제 그림이 맞는다
+        x_max = max(1000, math.ceil(plot["공영 노외주차장(면)"].max() / 1000) * 1000)
+        y_max = max(10, math.ceil(plot["1기당 전기차"].max() / 10) * 10)
+        pos = label_positions([(r["자치구"], r["공영 노외주차장(면)"], r["1기당 전기차"],
+                                1 if r["묶음"] == sites.GROUP_OK else 0) for _, r in plot.iterrows()], x_max, y_max)
+        plot["이름 위치"] = plot["자치구"].map(pos)
+        base = alt.Chart(plot).encode(
+            x=alt.X("공영 노외주차장(면):Q", title="공영 노외주차장 면수 (부지 여력 →)",
+                    scale=alt.Scale(domain=[0, x_max], nice=False),
+                    axis=alt.Axis(values=list(range(0, x_max + 1, 1000)), format=",.0f")),
+            y=alt.Y("1기당 전기차:Q", title="충전기 1대당 전기차 (부족 ↑)",
+                    scale=alt.Scale(domain=[0, y_max], nice=False)))
+        pts = base.mark_circle(size=140, opacity=0.9).encode(
+            color=alt.Color("묶음:N", scale=colors, legend=alt.Legend(orient="top", title=None)),
+            tooltip=["순위", "자치구", alt.Tooltip("1기당 전기차:Q", format=".2f"),
+                     "공영 노외주차장(개소)", alt.Tooltip("공영 노외주차장(면):Q", format=","), "묶음"])
+        # 이름표는 자리(오른쪽 · 왼쪽 · 위 · 아래)마다 따로 그린다. 여유 구는 옅게 써서 눈에 덜 띄게 한다.
+        name_color = alt.condition(alt.datum["묶음"] == sites.GROUP_OK, alt.value("#7A8794"), alt.value("#191919"))
+        names = alt.layer(*[
+            base.transform_filter(alt.datum["이름 위치"] == p).mark_text(fontSize=11, **m).encode(
+                text="자치구:N", color=name_color)
+            for p, m in LABEL_MARKS.items()])
+        guide = pd.DataFrame({"x": [sv["parking_median"]], "y": [sv["seoul_avg"]]})
+        vline = alt.Chart(guide).mark_rule(strokeDash=[4, 3], color="#5B6B7A").encode(x="x:Q")
+        hline = alt.Chart(guide).mark_rule(strokeDash=[4, 3], color="#5B6B7A").encode(y="y:Q")
+        st.altair_chart((vline + hline + pts + names).properties(height=460), width="stretch")
+        st.caption(f"가로 점선 = 서울 평균 {sv['seoul_avg']}대 · 세로 점선 = 공영 노외주차장 면수 25개 구 중간값 "
+                   f"{sv['parking_median']:,.0f}면 · 주차장: {sv['base']} (서울 합계 {sv['parking_total']['개소']:,}개소 "
+                   f"{sv['parking_total']['면']:,}면)")
+        # 25개 구가 표 안에서 스크롤 없이 다 보이게 높이를 맞춘다 (한 줄 35px + 머리글)
+        st.dataframe(sdf, hide_index=True, width="stretch", height=35 * (len(sdf) + 1) + 3, column_config={
+            "1기당 전기차": st.column_config.NumberColumn(format="%.2f"),
+            "공영 노외주차장(개소)": st.column_config.NumberColumn(format="localized"),
+            "공영 노외주차장(면)": st.column_config.NumberColumn(format="localized")})
+        st.caption("주차장 개소 · 면수까지만 안다. 전력 용량 · 구조 · 소유 관계로 실제로 설치할 수 있는지는 현장 확인이 필요하다.")
+
 with tab3:
     default = "강남구" if "강남구" in districts else districts[0]
     name = st.selectbox("자치구", districts, index=districts.index(default))
@@ -421,6 +524,35 @@ with tab5:
 **한계**
 - 전기차는 **등록지** 기준이다. 법인·리스 차가 많은 구는 실제 충전 수요보다 많아 보일 수 있다 (예: 강남구 9월 16,936대 → 10월 14,325대).
 - 충전기(11/26)와 등록대수(10월 말)의 시점이 다르다. 상태는 두 번 관측한 대표값이라 그 사이의 변화는 모른다.
-- 서울시 공식 통계(충전기 1기당 1.4대)는 집계 범위가 달라 직접 비교하지 않는다.
-- 이 지표는 ‘어디가 부족한가’를 보여 줄 뿐, 설치 가능한 부지·전력 용량·교통량은 담지 않는다.
+- 부지는 ‘설치 후보 부지’ 탭에서 공영 노외주차장 개소 · 면수로만 본다. 전력 용량 · 교통량은 담지 않는다.
 """)
+
+    st.markdown("**서울시 집계와 같은 범위로 대조**")
+    o_status, o = ask("/official", {"fast_kw": fast_kw, "include_unknown": include_unknown})
+    if o_status != 200:
+        show_error(o_status, o)
+    elif not o.get("available"):
+        st.info(o.get("message", ""))
+    else:
+        off, ours, gap = o["official"], o["ours"], o["gap"]
+        st.caption(f"서울시는 {off['기준']} 충전기를 {off['충전기']:,}기로 밝혔다 ({off['출처']}). "
+                   f"서울시 집계는 {off['범위']}이고, 우리 데이터는 {ours['범위']}다.")
+        st.dataframe(pd.DataFrame(o["bridge"]), hide_index=True, width="stretch", column_config={
+            "충전기": st.column_config.NumberColumn(format="localized"),
+            "1기당 전기차": st.column_config.NumberColumn(format="%.2f")})
+        c1, c2 = st.columns(2)
+        c1.metric("API로 확인되는 비율", f"{o['coverage_pct']}%",
+                  help=f"우리 0단계 {ours['삭제 제외']:,}기 ÷ 서울시 집계 {off['충전기']:,}기")
+        c2.metric("API에 없는 차이", f"{gap['충전기']:,}기", help=gap["설명"])
+        ref = o["ref_2022"]
+        st.markdown(
+            f"- 차이 {gap['충전기']:,}기({gap['공식 대비(%)']}%)는 API에 등록되지 않은 충전기와 집계 시점 차이(9월 → 11/26)다. "
+            "이 데이터만으로는 둘을 나눌 수 없다.\n"
+            f"- 서울시 집계는 콘센트형까지 센다. {ref['as_of']} 누적 {ref['total']:,}기 중 콘센트형이 {ref['콘센트형']:,}기"
+            f"({ref['콘센트형 비율(%)']}%)였다 (서울시 보도자료 2022.11.7). API에서는 3kW 이하가 "
+            f"{o['bands'][0]['충전기']:,}기({o['bands'][0]['비율(%)']}%)뿐이라, 서울시 집계 쪽에 콘센트형이 더 많이 들어 있을 수 있다.\n"
+            f"- 그래서 공식 통계의 1기당 1.4~1.5대와 우리 0단계 {o['bridge'][1]['1기당 전기차']:.2f}대는 범위 차이로 설명되고, "
+            f"‘쓸 수 있는 급속’으로 좁히면 {o['bridge'][-1]['1기당 전기차']:.1f}대가 된다.")
+        with st.expander("우리 0단계 충전기를 출력 구간으로 나누면"):
+            st.dataframe(pd.DataFrame(o["bands"]), hide_index=True, width="stretch", column_config={
+                "충전기": st.column_config.NumberColumn(format="localized")})
