@@ -29,7 +29,7 @@
 Python 3.11 이상. 아래 명령은 Windows PowerShell 기준이다 (macOS · Linux는 `.venv/bin/activate`).
 
 ```powershell
-git clone <저장소 주소>
+git clone https://github.com/jiyeon11111/acdc-ev-charger.git
 cd acdc-ev-charger
 python -m venv .venv
 .venv\Scripts\activate
