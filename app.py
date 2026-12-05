@@ -96,6 +96,8 @@ def gu_map(rows, value_key, title, selected=()):
     geo = load_geo(str(GEO), GEO.stat().st_mtime)
     by_name = {x["gu"]: x for x in rows}
     feats, labels = [], []
+    vals = [x.get(value_key) for x in rows if x.get(value_key) is not None]
+    lo, hi = (min(vals), max(vals)) if vals else (0, 0)
     for f in geo["features"]:
         name = f["properties"]["name"]
         x = by_name.get(name, {})
@@ -104,7 +106,10 @@ def gu_map(rows, value_key, title, selected=()):
             "name": name, "value": value, "rank": x.get("rank"), "chargers": x.get("chargers"),
             "picked": name in selected}})
         labels.append({"lon": f["properties"]["lon"], "lat": f["properties"]["lat"],
-                       "text": name[:-1] if len(name) > 2 else name, "has": value is not None})
+                       "text": name[:-1] if len(name) > 2 else name, "has": value is not None,
+                       # 색이 진한 칸(상위 약 40%)은 어두운 글자가 묻히니 흰 글자로 쓴다
+                       "fill": ("#8a97a3" if value is None else
+                                "#ffffff" if hi > lo and (value - lo) / (hi - lo) >= 0.6 else "#102b44")})
     shapes = alt.Chart(alt.Data(values=feats)).mark_geoshape(stroke="white", strokeWidth=1).encode(
         color=alt.condition("datum.properties.value === null", alt.value("#e6e9ed"),
                             alt.Color("properties.value:Q", title=title, scale=alt.Scale(scheme="blues"),
@@ -115,9 +120,12 @@ def gu_map(rows, value_key, title, selected=()):
                  alt.Tooltip("properties.rank:Q", title="순위"),
                  alt.Tooltip("properties.chargers:Q", title="충전기(기)")],
     )
-    names = alt.Chart(alt.Data(values=labels)).mark_text(fontSize=11, fontWeight="bold").encode(
-        longitude="lon:Q", latitude="lat:Q", text="text:N",
-        color=alt.condition("datum.has", alt.value("#102b44"), alt.value("#8a97a3")))
+    # 글자색을 color 인코딩으로 주면 지도 색 범례(color)와 충돌해 지도가 안 그려진다.
+    # 그래서 글자색마다 층을 따로 만들어 고정색으로 칠한다.
+    base_names = alt.Chart(alt.Data(values=labels)).encode(longitude="lon:Q", latitude="lat:Q", text="text:N")
+    names = alt.layer(*[
+        base_names.transform_filter(f"datum.fill === '{c}'").mark_text(fontSize=11, fontWeight="bold", color=c)
+        for c in ("#102b44", "#ffffff", "#8a97a3")])
     return (shapes + names).project(type="mercator").properties(height=430)
 
 st.set_page_config(page_title="AC/DC · 서울 급속충전기 부족 순위", layout="wide",
@@ -138,6 +146,13 @@ st.markdown("""<style>
 /* 기본 위쪽 여백(약 6rem)을 줄여 제목이 바로 보이게 한다 */
 [data-testid='stMainBlockContainer'], .block-container {padding-top: 3rem !important;}
 [data-testid='stSidebarUserContent'] {padding-top: 1rem !important;}
+/* 탭: 화면 폭에 비해 작아 눈에 안 띄어서, 글자를 키우고 고른 탭은 초록 바탕으로 표시한다 (Streamlit 1.68: stTab) */
+[data-testid='stTabs'] {margin-top: 2rem;}
+[data-testid='stTabs'] [role='tablist'] {gap: 6px; margin-bottom: 0.75rem;}
+[data-testid='stTab'] {height: auto !important; padding: 10px 18px !important; border-radius: 10px 10px 0 0; background: #f3f6f8;}
+[data-testid='stTab'] p {font-size: 1.12rem !important; font-weight: 600 !important;}
+[data-testid='stTab'][aria-selected='true'] {background: #e3f5ec;}
+[data-testid='stTab'][aria-selected='true'] p {color: #13804f !important;}
 </style>""", unsafe_allow_html=True)
 
 
@@ -510,7 +525,8 @@ with tab_plan:
                            f"이 중 **{tt['fix']:,}기**는 고장·상태 미상 충전기를 고쳐서 채울 수 있고, "
                            f"**{tt['new']:,}기**는 새로 놓아야 합니다. 다 채우면 1기당 전기차는 "
                            f"{p['average']}대에서 {tt['per_charger_after']}대가 됩니다.")
-                short = [x for x in p["items"] if x["need"] > 0]
+                # 부족 순위(지금 1기당 전기차가 많은 순)로 줄 세운다. 발표 자료의 설치 계획 그래프와 같은 순서
+                short = sorted([x for x in p["items"] if x["need"] > 0], key=lambda x: -(x["per_charger"] or 0))
                 long = pd.DataFrame(
                     [{"자치구": x["gu"], "구분": "고쳐서 채움", "기": x["fix"], "필요": x["need"]} for x in short] +
                     [{"자치구": x["gu"], "구분": "새로 설치", "기": x["new"], "필요": x["need"]} for x in short])
@@ -518,20 +534,21 @@ with tab_plan:
                 stack = alt.Chart(long).mark_bar().encode(
                     x=alt.X("sum(기):Q", title="더 필요한 쓸 수 있는 급속충전기(기)"),
                     y=alt.Y("자치구:N", sort=order, title=None, axis=alt.Axis(labelOverlap=False, labelFontSize=13)),
-                    # 고쳐서 채울 몫(연한 색)을 먼저, 새로 설치할 몫(진한 색)을 뒤에 쌓는다
+                    # 고쳐서 채울 몫(진한 색, 강조)을 먼저, 새로 설치할 몫(연한 색)을 뒤에 쌓는다
                     color=alt.Color("구분:N", title=None, sort=["고쳐서 채움", "새로 설치"],
-                                    scale=alt.Scale(domain=["고쳐서 채움", "새로 설치"], range=[BAR, BAR_FOCUS]),
+                                    scale=alt.Scale(domain=["고쳐서 채움", "새로 설치"], range=[BAR_FOCUS, BAR]),
                                     legend=alt.Legend(orient="top")),
                     order=alt.Order("구분:N", sort="ascending"),
                     tooltip=["자치구", "구분", "기", alt.Tooltip("필요:Q", title="필요 합계")],
                 )
                 st.altair_chart(stack.properties(height=max(200, 34 * len(short))), width="stretch")
             table = pd.DataFrame([{
-                "자치구": x["gu"], "지금 1기당": x["per_charger"], "지금 쓸 수 있는 급속": x["chargers"],
+                "부족 순위": i + 1, "자치구": x["gu"], "지금 1기당": x["per_charger"], "지금 쓸 수 있는 급속": x["chargers"],
                 "더 필요": x["need"], "고쳐서 채움": x["fix"], "새로 설치": x["new"],
                 "채운 뒤 1기당": x["per_charger_after"], "이용 제한 급속(개방 협의 대상)": x["restricted_fast"],
-            } for x in p["items"]])
-            st.dataframe(table, hide_index=True, width="stretch", column_config={
+            } for i, x in enumerate(sorted(p["items"], key=lambda x: -(x["per_charger"] or 0)))])
+            # 스크롤 없이 모든 구가 보이게 높이를 맞춘다 (한 줄 35px + 머리글)
+            st.dataframe(table, hide_index=True, width="stretch", height=35 * (len(table) + 1) + 3, column_config={
                 "지금 1기당": st.column_config.NumberColumn(format="%.2f"),
                 "채운 뒤 1기당": st.column_config.NumberColumn(format="%.2f"),
             })
@@ -746,7 +763,7 @@ with tab5:
         c1, c2 = st.columns(2)
         c1.metric("API로 확인되는 비율", f"{o['coverage_pct']}%",
                   help=f"우리 0단계 {ours['삭제 제외']:,}기 ÷ 서울시 집계 {off['충전기']:,}기")
-        c2.metric("API에 없는 차이", f"{gap['충전기']:,}기", help=gap["설명"])
+        c2.metric("서울시 집계와의 차이", f"{gap['충전기']:,}기", help=gap["설명"])
         ref = o["ref_2022"]
         st.markdown(
             f"- 차이 {gap['충전기']:,}기({gap['공식 대비(%)']}%)는 API에 등록되지 않은 충전기와 집계 시점 차이(9월 → 11/26)다. "
