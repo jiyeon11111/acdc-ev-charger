@@ -55,6 +55,10 @@ TYPE_RULE_MAX_KW = 50
 
 TOP_N_MIN, TOP_N_MAX, DEFAULT_TOP_N = 1, 25, 10
 
+# 설치 계획: 목표 '쓸 수 있는 급속 1기당 전기차'(대)의 허용 범위와 한 번에 더해 볼 수 있는 최대 기수
+TARGET_MIN, TARGET_MAX = 10, 200
+ADD_MAX = 1000
+
 # ── 충전기 상태(stat) 묶음 ─────────────────────────────────────
 # 대표 상태(rep_stat) = 2회 수집에서 가장 많이 나온 stat 코드, 동률이면 최근(2회차) 값
 STATUS_OK = "정상"

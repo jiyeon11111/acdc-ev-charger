@@ -10,6 +10,8 @@
                 상태 미상(0·9)은 따로 세고, include_unknown=True일 때만 정상에 더한다
 """
 
+import math
+
 import pandas as pd
 
 from src import config
@@ -54,9 +56,16 @@ def step_frames(chargers, fast_kw, include_unknown=False):
 # 2. 입력값 확인 (범위 밖 값은 여기서 걸러 422로 알린다)
 # =====================================================================
 
-def validate(ds, step=None, fast_kw=None, top_n=None, gu=None):
+def validate(ds, step=None, fast_kw=None, top_n=None, gu=None, target=None, add=None):
     """잘못된 값이 있으면 [{'param','message','allowed'}] 목록을 돌려준다. 없으면 빈 목록."""
     errors = []
+    if target is not None and not (config.TARGET_MIN <= target <= config.TARGET_MAX):
+        errors.append({"param": "target",
+                       "message": f"target(목표 1기당 전기차)은 {config.TARGET_MIN}~{config.TARGET_MAX}대 사이여야 합니다 (받은 값: {target})",
+                       "allowed": f"{config.TARGET_MIN} ~ {config.TARGET_MAX}"})
+    if add is not None and not (0 <= add <= config.ADD_MAX):
+        errors.append({"param": "add", "message": f"add(추가 설치 기수)는 0~{config.ADD_MAX}기 사이여야 합니다 (받은 값: {add})",
+                       "allowed": f"0 ~ {config.ADD_MAX}"})
     if step is not None and step not in config.STEPS:
         errors.append({"param": "step", "message": f"step은 0~3 사이여야 합니다 (받은 값: {step})",
                        "allowed": "0, 1, 2, 3"})
@@ -89,6 +98,9 @@ def gu_table(ds, fast_kw=config.DEFAULT_FAST_KW, include_unknown=False):
     t = ds.ev.rename(columns={"시군구_코드": "code", "자치구": "gu", "전기차_등록대수": "ev"}).set_index("code")
     for step, df in frames.items():
         t[f"n{step}"] = df.groupby("gu_code").size()
+        # 출력(kW) 합: 50kW 1기와 200kW 1기를 똑같이 1기로 세는 한계를 보완하려고 함께 계산한다
+        kw = pd.to_numeric(df["output"], errors="coerce").fillna(0)
+        t[f"kw{step}"] = kw.groupby(df["gu_code"]).sum().round()
     s2 = frames[2]
     groups = status_group(s2["rep_stat"])
     for col, name in (("ok2", config.STATUS_OK), ("unknown2", config.STATUS_UNKNOWN), ("bad2", config.STATUS_BAD)):
@@ -143,6 +155,9 @@ def ranking(ds, step=config.DEFAULT_STEP, fast_kw=config.DEFAULT_FAST_KW,
             "unknown_rate": round(r.unknown2 / r.n2 * 100, 1) if r.n2 else None,
             "per_charger_step0": per0,
             "rank_step0": rank0,
+            # 선택 단계 충전기의 출력 합과 전기차 1대당 출력 (작을수록 부족, IEA 'kW/EV' 방식)
+            "kw": int(getattr(r, f"kw{step}")),
+            "kw_per_ev": round(getattr(r, f"kw{step}") / r.ev, 2) if r.ev else None,
             # 양수 = 전체 충전기 기준보다 순위가 올라감(숨은 부족 구)
             "rank_change": (rank0 - rank) if (rank is not None and rank0 is not None) else None,
         })
@@ -173,10 +188,13 @@ def _seoul_summary(t, step, include_unknown, ds, fast_kw):
     n0 = int(t["n0"].sum())
     ok2, unknown2, bad2 = int(t["ok2"].sum()), int(t["unknown2"].sum()), int(t["bad2"].sum())
     # 상태 미상을 넣고 뺐을 때의 서울 값 (화면에 기준을 밝히기 위해 둘 다 계산)
+    kw_step = int(t[f"kw{step}"].sum())
     return {
         "ev": ev_total,
         "chargers": n_step,
         "per_charger": _ratio(ev_total, n_step),
+        "kw": kw_step,
+        "kw_per_ev": round(kw_step / ev_total, 2) if ev_total else None,
         "chargers_step0": n0,
         "per_charger_step0": _ratio(ev_total, n0),
         "stages": {str(s): int(t[f"n{s}"].sum()) for s in config.STEPS},
@@ -242,6 +260,87 @@ def data_info(ds):
         "charger_file": m.get("charger_file", ""),
         "ev_file": m.get("ev_file", ""),
         "chargers_total": int(len(ds.chargers)),
+    }
+
+
+# =====================================================================
+# 3-1. 설치 계획: 목표를 맞추려면 구마다 몇 기가 더 필요한가
+# =====================================================================
+
+def plan(ds, target=None, fast_kw=config.DEFAULT_FAST_KW, include_unknown=False):
+    """'쓸 수 있는 급속 1기당 전기차를 target대 이하로' 맞추려면 구마다 몇 기가 더 필요한지 계산한다.
+
+    필요한 기수 = 올림(전기차 ÷ 목표) − 지금 쓸 수 있는 급속(3단계)
+      그중 고쳐서 채울 몫 = 외부 개방 급속 중 사용 불가(1·4·5) + 상태 미상(0·9, 정상에 넣지 않았을 때)
+                           → 새로 놓지 않고 점검·상태 확인만으로 늘릴 수 있는 최대치
+      나머지 = 새로 놓아야 할 몫
+    이용 제한 급속(입주민·버스 전용 등)은 열 수 있는지 데이터로 알 수 없어, '개방 협의 대상'으로 보여 주기만 한다.
+    target을 비우면 지금 기준의 평균(서울 전체 또는 샘플)을 목표로 쓴다.
+    """
+    t, _ = gu_table(ds, fast_kw, include_unknown)
+    ev_total, n3_total = int(t["ev"].sum()), int(t["n3"].sum())
+    average = _ratio(ev_total, n3_total)
+    # 평균에 맞출 때는 반올림하지 않은 평균을 쓴다. 반올림 값(58.23)을 쓰면 평균과 같은 구가 '1기 부족'으로 나온다.
+    exact_average = ev_total / n3_total if n3_total else None
+    goal = float(target) if target is not None else float(exact_average or config.TARGET_MIN)
+    rows = []
+    for r in t.itertuples(index=False):
+        # 1e-9: 7,400 ÷ 37 = 200처럼 나누어떨어질 때 부동소수 오차로 1기를 더 세지 않게 한다
+        gap = max(0, math.ceil(r.ev / goal - 1e-9) - int(r.n3))
+        pool = int(r.bad2) + (0 if include_unknown else int(r.unknown2))
+        fix = min(gap, pool)
+        rows.append({
+            "gu": r.gu, "code": r.code, "ev": int(r.ev), "chargers": int(r.n3),
+            "per_charger": _ratio(int(r.ev), int(r.n3)),
+            "need": gap, "fix": fix, "new": gap - fix,
+            "chargers_after": int(r.n3) + gap,
+            "per_charger_after": _ratio(int(r.ev), int(r.n3) + gap),
+            "fixable_pool": pool,
+            "restricted_fast": int(r.n1) - int(r.n2),
+        })
+    rows.sort(key=lambda x: (-x["need"], x["gu"]))
+    need, fix = sum(x["need"] for x in rows), sum(x["fix"] for x in rows)
+    short = [x for x in rows if x["need"] > 0]
+    return {
+        "data": data_info(ds),
+        "target": round(goal, 2),
+        "target_is_average": target is None,
+        "average": average,
+        "fast_kw": fast_kw,
+        "include_unknown": include_unknown,
+        "totals": {
+            "gu_short": len(short), "need": need, "fix": fix, "new": need - fix,
+            "chargers_now": n3_total, "chargers_after": n3_total + need,
+            "per_charger_after": _ratio(ev_total, n3_total + need),
+        },
+        "items": rows,
+        "message": "" if short else "모든 구가 이미 목표를 맞추고 있습니다",
+        "rule": ("필요한 기수 = 올림(전기차 ÷ 목표) − 지금 쓸 수 있는 급속. "
+                 "고쳐서 채울 몫 = 외부 개방 급속 중 사용 불가" + ("" if include_unknown else "·상태 미상") +
+                 " (점검·상태 확인만으로 늘릴 수 있는 최대치). 나머지는 새로 설치. "
+                 "이용 제한 급속은 개방 협의 대상으로만 표시."),
+    }
+
+
+def simulate(ds, gu, add, fast_kw=config.DEFAULT_FAST_KW, include_unknown=False):
+    """한 구에 쓸 수 있는 급속을 add기 더 놓으면 1기당 전기차와 순위가 어떻게 바뀌는지. 다른 구는 그대로 둔다."""
+    t, _ = gu_table(ds, fast_kw, include_unknown)
+    if gu not in set(t["gu"]):
+        return None
+    after_n3 = [int(n) + (add if g == gu else 0) for g, n in zip(t["gu"], t["n3"])]
+    before = [_ratio(int(e), int(n)) for e, n in zip(t["ev"], t["n3"])]
+    after = [_ratio(int(e), n) for e, n in zip(t["ev"], after_n3)]
+    i = list(t["gu"]).index(gu)
+    rb, ra = _rank(before)[i], _rank(after)[i]
+    ev_total, n3_total = int(t["ev"].sum()), int(t["n3"].sum())
+    return {
+        "gu": gu, "add": add, "fast_kw": fast_kw, "include_unknown": include_unknown,
+        "ev": int(t["ev"].iloc[i]),
+        "chargers_before": int(t["n3"].iloc[i]), "chargers_after": after_n3[i],
+        "per_charger_before": before[i], "per_charger_after": after[i],
+        "rank_before": None if pd.isna(rb) else int(rb), "rank_after": None if pd.isna(ra) else int(ra),
+        "total_gu": len(t),
+        "average_before": _ratio(ev_total, n3_total), "average_after": _ratio(ev_total, n3_total + add),
     }
 
 

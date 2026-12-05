@@ -34,6 +34,8 @@ ALLOWED = {
     "top_n": "1 ~ 25",
     "include_unknown": "true 또는 false",
     "gu": "자치구 이름 (예: 강남구)",
+    "target": f"{config.TARGET_MIN} ~ {config.TARGET_MAX} (목표 1기당 전기차, 대)",
+    "add": f"0 ~ {config.ADD_MAX} (추가 설치 기수)",
 }
 
 
@@ -70,6 +72,26 @@ def split_names(gu):
     for item in gu or []:
         names += [x.strip() for x in item.split(",") if x.strip()]
     return names
+
+
+@app.get("/")
+def root():
+    """주소만 열었을 때 무엇을 할 수 있는지 알려 준다 (404 대신)."""
+    return {
+        "service": "서울 급속충전기 부족 순위 API (D팀 AC/DC)",
+        "docs": "/docs",
+        "endpoints": {
+            "/ranking": "자치구 순위 (step, fast_kw, include_unknown, gu, top_n)",
+            "/plan": "목표 1기당 전기차를 맞추려면 구마다 몇 기가 더 필요한지 (target, fast_kw, include_unknown)",
+            "/simulate": "한 구에 몇 기를 더 놓으면 순위가 어떻게 바뀌는지 (gu, add, fast_kw, include_unknown)",
+            "/sites": "설치 후보 부지: 부족 순위 × 자치구별 공영 노외주차장 (step, fast_kw, include_unknown)",
+            "/official": "서울시 집계(콘센트형 포함)와 같은 범위로 대조 (fast_kw, include_unknown)",
+            "/districts/{name}": "자치구 하나 자세히",
+            "/counts": "건수 검증표",
+            "/meta": "고를 수 있는 값과 데이터 출처",
+            "/health": "서버 상태",
+        },
+    }
 
 
 @app.get("/health")
@@ -113,18 +135,56 @@ def ranking(
                             gu=names, top_n=top_n)
 
 
+@app.get("/plan")
+def plan(
+    target: Annotated[float | None, Query(description=f"목표 1기당 전기차(대), {config.TARGET_MIN}~{config.TARGET_MAX}. 비우면 지금 평균")] = None,
+    fast_kw: Annotated[int, Query(description="급속 기준 kW: 30, 50, 100")] = config.DEFAULT_FAST_KW,
+    include_unknown: bool = False,
+):
+    """설치 계획: 목표를 맞추려면 구마다 '쓸 수 있는 급속'이 몇 기 더 필요한지, 그중 고쳐서 채울 몫과 새로 놓을 몫."""
+    ds = get_dataset()
+    errors = analysis.validate(ds, fast_kw=fast_kw, target=target)
+    if errors:
+        raise HTTPException(status_code=422, detail=errors)
+    return analysis.plan(ds, target=target, fast_kw=fast_kw, include_unknown=include_unknown)
+
+
+@app.get("/simulate")
+def simulate(
+    gu: Annotated[str, Query(description="자치구 이름 (예: 강동구)")],
+    add: Annotated[int, Query(description=f"더 놓을 쓸 수 있는 급속 기수, 0~{config.ADD_MAX}")] = 10,
+    fast_kw: Annotated[int, Query(description="급속 기준 kW: 30, 50, 100")] = config.DEFAULT_FAST_KW,
+    include_unknown: bool = False,
+):
+    """한 구에 쓸 수 있는 급속을 add기 더 놓으면 1기당 전기차와 순위가 어떻게 바뀌는지 (다른 구는 그대로)."""
+    ds = get_dataset()
+    names = split_names([gu])
+    if len(names) != 1:
+        raise HTTPException(status_code=422, detail=[{
+            "param": "gu", "message": f"gu에는 자치구 하나만 넣어야 합니다 (받은 값: {gu!r})",
+            "allowed": ", ".join(ds.ev["자치구"])}])
+    errors = analysis.validate(ds, fast_kw=fast_kw, add=add, gu=names)
+    if errors:
+        raise HTTPException(status_code=422, detail=errors)
+    return analysis.simulate(ds, names[0], add, fast_kw=fast_kw, include_unknown=include_unknown)
+
+
 @app.get("/districts/{name}")
 def district(
     name: str,
     fast_kw: Annotated[int, Query(description="급속 기준 kW: 30, 50, 100")] = config.DEFAULT_FAST_KW,
     include_unknown: bool = False,
+    limit: Annotated[int, Query(description="쓸 수 있는 충전기 목록에 담을 최대 기수 (1~2000, 기본 100)")] = 100,
 ):
     """자치구 하나: 단계별로 몇 기가 왜 빠졌는지, 상태, 이용 제한 사유, 쓸 수 있는 충전기 목록."""
     ds = get_dataset()
     errors = analysis.validate(ds, fast_kw=fast_kw)
+    if not 1 <= limit <= 2000:
+        errors.append({"param": "limit", "message": f"limit은 1~2000 사이여야 합니다 (받은 값: {limit})",
+                       "allowed": "1 ~ 2000"})
     if errors:
         raise HTTPException(status_code=422, detail=errors)
-    result = analysis.district(ds, name.strip(), fast_kw=fast_kw, include_unknown=include_unknown)
+    result = analysis.district(ds, name.strip(), fast_kw=fast_kw, include_unknown=include_unknown, limit=limit)
     if result is None:
         raise HTTPException(status_code=404, detail=analysis.validate(ds, gu=[name.strip()])[0]["message"])
     return result
